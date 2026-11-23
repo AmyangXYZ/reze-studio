@@ -77,10 +77,11 @@ def neck_opening(m):
     return best
 
 
-def seat(m):
-    """reze's head seated on the host's neck as it sits on 塞勒涅's, for a host whose
-    face is another size and would carry the head off the neck in a face fit."""
-    head = PMX(maidselene.HEAD)
+def seat(m, head_path=None):
+    """reze's head (or `head_path`, the head being grafted) seated on the host's neck as
+    it sits on 塞勒涅's, for a host whose face is another size and would carry the head
+    off the neck in a face fit."""
+    head = PMX(head_path or maidselene.HEAD)
     face = np.array([v[0] for v in head.vertices])[np.unique(holefill.tris_of(head, ['face01']))].mean(0)
     ring = neck_opening(m)
     off = ring + SEAT - face
@@ -231,7 +232,9 @@ def hatsplit(m, mat, asname, on=r'^頭$', hair=r'^hair'):
 
 
 def main(host, out_dir, drop=None, rename=None, hat=None, wear=None, scale=None, trim=None, seated=False,
-         head=None, take=None):
+         head=None, take=None, head_scale=1.0):
+    """`head_scale`: the head's size against its own, 1.0 by default; None lets the
+    face fit choose it, so the head takes the host's own head size."""
     name = os.path.basename(out_dir.rstrip('/'))
     work = os.path.join(out_dir, '_work')
     build = os.path.join(work, name + '.pmx')
@@ -259,9 +262,12 @@ def main(host, out_dir, drop=None, rename=None, hat=None, wear=None, scale=None,
             if os.path.exists(fp):
                 shutil.copyfile(fp, os.path.join(work, 'textures', os.path.basename(fp)))
         m.textures = ['textures\\' + os.path.basename(t.replace('\\', '/')) for t in m.textures]
+        # only a name the head's own bones also use: Makima's braid (hf_) under reze's
+        # face, with no hair of reze's coming, keeps its names
+        theirs = {b['name'] for b in PMX(head or maidselene.HEAD).bones}
         n = 0
         for b in m.bones:
-            if CHAIN.match(b['name']):
+            if CHAIN.match(b['name']) and b['name'] in theirs:
                 b['name'], b['name_en'] = 'host_' + b['name'], 'host_' + b['name_en']
                 n += 1
         if n:
@@ -315,9 +321,10 @@ def main(host, out_dir, drop=None, rename=None, hat=None, wear=None, scale=None,
         before = {b['name'] for b in PMX(build).bones}
         subprocess.run([sys.executable, os.path.join(HERE, 'headgraft.py'),
                         '--host', build, '--head', source, '--out', build,
-                        '--drop', ','.join(drop), '--scale', '1']
+                        '--drop', ','.join(drop)]
+                       + (['--scale', str(head_scale)] if head_scale is not None else [])
                        + (['--take', ','.join(take)] if take else [])
-                       + (['--offset=' + ','.join(f'{x:.5f}' for x in seat(PMX(build)))] if seated else [])
+                       + (['--offset=' + ','.join(f'{x:.5f}' for x in seat(PMX(build), head))] if seated else [])
                        + (['--trim-above', str(trim)] if trim is not None else []), check=True)
         if head:
             # the head's own chains, kept off the host's accessories and out of any

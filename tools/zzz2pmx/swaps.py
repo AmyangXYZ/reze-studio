@@ -52,6 +52,211 @@ def makima_head():
     hairmix.main('makima', M + '_makima_head')
 
 
+def _sample(m, mat, a):
+    """The sheet `a` (H x W x 4) under material `mat`'s vertices."""
+    import numpy as np
+    import holefill
+    H, W = a.shape[:2]
+    uv = np.array([m.vertices[int(i)][2] for i in np.unique(holefill.slices(m)[mat])])
+    return a[np.clip((uv[:, 1] % 1) * H, 0, H - 1).astype(int), np.clip((uv[:, 0] % 1) * W, 0, W - 1).astype(int)]
+
+
+def _drop_unused_texture(m, out, i):
+    """Texture `i` out of the list and off disk when no material names it any more."""
+    used = {x['tex'] for x in m.materials} | {x['sph'] for x in m.materials}         | {x['toon'] for x in m.materials if not x['toon_shared']}
+    if i in used:
+        return
+    fp = os.path.join(out, m.textures[i].replace('\\', '/'))
+    if os.path.exists(fp):
+        os.remove(fp)
+    m.textures.pop(i)
+    for x in m.materials:
+        for k in ('tex', 'sph') + (() if x['toon_shared'] else ('toon',)):
+            if x[k] > i:
+                x[k] -= 1
+
+
+def own_sheet(mat, gain=(0.86, 0.85, 0.84), contrast=1.25, like=None, desat=0.0):
+    """A material gets a sheet of its own, darker by `gain` per channel and with its
+    painted shading pushed `contrast` times further from the material's median:
+    荷鲁斯's towel is (219,212,211) on the skin's atlas and reads as flat white under
+    reze-design's cloth shader. With `like`, a material of reze's, the gain is instead
+    the one that brings this material's median colour to that one's: the host skin
+    to reze's skin tone. `desat` takes that share of every pixel's tint off it, toward
+    its own grey: the towel's painted pink patches read as dirt. The sheet is named by a hash of the settings, since the
+    studio caches textures by file name."""
+    def post(out):
+        import hashlib
+        import numpy as np
+        from PIL import Image
+        from pmx import PMX
+        from pmxw import write_pmx
+        path = os.path.join(out, os.path.basename(out) + '.pmx')
+        m = PMX(path)
+        x = next(x for x in m.materials if x['name'] == mat)
+        old = x['tex']
+        a = np.asarray(Image.open(os.path.join(out, m.textures[old].replace('\\', '/'))).convert('RGBA')).astype(np.float32)
+        med = np.median(_sample(m, mat, a)[:, :3], 0)
+        rgb = med * (np.maximum(a[..., :3], 1) / med) ** contrast
+        if desat:
+            rgb = rgb + desat * (rgb.mean(-1, keepdims=True) - rgb)
+        a[..., :3] = rgb
+        # the gain is read with the tint off, so `like` lands on that median exactly
+        now = np.median(_sample(m, mat, a)[:, :3], 0)
+        g = np.array(gain, float)
+        if like:
+            r = PMX(REZE)
+            y = next(y for y in r.materials if y['name'] == like)
+            ra = np.asarray(Image.open(os.path.join(os.path.dirname(REZE), r.textures[y['tex']].replace('\\', '/')))
+                            .convert('RGBA')).astype(np.float32)
+            g = np.median(_sample(r, like, ra)[:, :3], 0) / now
+        a[..., :3] = np.clip(rgb * g, 0, 255)
+        tag = hashlib.md5(repr((np.round(g, 4).tolist(), contrast, desat)).encode()).hexdigest()[:8]
+        name = f'{mat}_{tag}.png'
+        # earlier builds' sheets for this material, gone: the folder is not cleared
+        for f in os.listdir(os.path.join(out, 'textures')):
+            if f.startswith(mat + '_') and f.endswith('.png'):
+                os.remove(os.path.join(out, 'textures', f))
+        Image.fromarray(a.astype(np.uint8)).save(os.path.join(out, 'textures', name), optimize=True)
+        m.textures.append('textures\\' + name)
+        x['tex'] = len(m.textures) - 1
+        _drop_unused_texture(m, out, old)
+        write_pmx(path, m)
+        print(f'  {mat}: own sheet {name}, median {np.round(med).tolist()} -> {np.round(now * g).tolist()}, '
+              f'shading x{contrast}')
+    return post
+
+
+REZE = M + 'reze/reze.pmx'
+
+
+def reze_settings(like=None, only=None):
+    """Every material reze has by name, and those `like` maps to one of hers (the host
+    skin to `skin`, a garment to `shirt`), take her ambient, outline (colour, size, on
+    or off) and toon sheet, the sheet copied in by file: the host's own were a dark
+    outline twice as thick and the shared toon. `only` limits it to those materials:
+    another head's face is called face01 too, and keeps its own."""
+    like = like or {}
+    def post(out):
+        import shutil
+        from pmx import PMX
+        from pmxw import write_pmx
+        r = PMX(REZE)
+        rm = {y['name']: y for y in r.materials}
+        path = os.path.join(out, os.path.basename(out) + '.pmx')
+        m = PMX(path)
+
+        def tex(i):
+            fn = os.path.basename(r.textures[i].replace('\\', '/'))
+            dst = os.path.join(out, 'textures', fn)
+            if not os.path.exists(dst):
+                shutil.copyfile(os.path.join(os.path.dirname(REZE), 'textures', fn), dst)
+            key = 'textures\\' + fn
+            if key not in m.textures:
+                m.textures.append(key)
+            return m.textures.index(key)
+        done = []
+        for x in m.materials:
+            if only is not None and x['name'] not in only:
+                continue
+            y = rm.get(like.get(x['name'], x['name']))
+            if y is None:
+                continue
+            x['ambient'] = list(y['ambient'])
+            x['edge_color'] = list(y['edge_color'])
+            x['edge_size'] = y['edge_size']
+            x['flag'] = (x['flag'] & ~0x10) | (y['flag'] & 0x10)
+            x['toon_shared'] = y['toon_shared']
+            x['toon'] = y['toon'] if y['toon_shared'] or y['toon'] < 0 else tex(y['toon'])
+            done.append(x['name'] if x['name'] == y['name'] else f"{x['name']} (as {y['name']})")
+        write_pmx(path, m)
+        print(f"  reze's ambient, outline and toon on: {', '.join(done)}")
+    return post
+
+
+def rename_mats(names):
+    """Materials renamed after the build, for the studio's classifier."""
+    def post(out):
+        from pmx import PMX
+        from pmxw import write_pmx
+        path = os.path.join(out, os.path.basename(out) + '.pmx')
+        m = PMX(path)
+        for x in m.materials:
+            if x['name'] in names:
+                x['name'] = x['name_en'] = names[x['name']]
+        write_pmx(path, m)
+    return post
+
+
+def clear_of(mat, skin='skin', margin=0.01, rounds=4):
+    """Every vertex of `mat` inside `skin` pushed out along the skin's normal to
+    `margin` above it, the push blended into its neighbours so the piece does not kink:
+    reze's choker on 荷鲁斯's fuller nape sat up to 0.13 inside it."""
+    def post(out):
+        import numpy as np
+        from pmx import PMX
+        from pmxw import write_pmx
+        import holefill
+        from surface import Mesh
+        path = os.path.join(out, os.path.basename(out) + '.pmx')
+        m = PMX(path)
+        sl = holefill.slices(m)
+        V = np.array([v[0] for v in m.vertices])
+        S = Mesh(V, np.array(sl[skin]))
+        ids = np.unique(sl[mat])
+        d, t, bar = S.closest(V[ids])
+        f = S.F[t]
+        q = V[f[:, 0]] * bar[:, :1] + V[f[:, 1]] * bar[:, 1:2] + V[f[:, 2]] * bar[:, 2:3]
+        n = S.normal[t]
+        gap = np.einsum('ij,ij->i', V[ids] - q, n)
+        need = np.maximum(margin - gap, 0.0)
+        need[gap >= 0] = 0.0
+        full = need.copy()
+        at = {int(v): k for k, v in enumerate(ids)}
+        nbr = [set() for _ in ids]
+        for tri in sl[mat]:
+            for u in tri:
+                for v in tri:
+                    if u != v:
+                        nbr[at[int(u)]].add(at[int(v)])
+        nbr = [np.array(sorted(x), int) for x in nbr]
+        for _ in range(rounds):
+            need = np.array([0.5 * need[k] + 0.5 * need[ns].mean() if len(ns) else need[k] for k, ns in enumerate(nbr)])
+        need = np.maximum(need, full)
+        for k, i in enumerate(ids):
+            if need[k] > 1e-5:
+                v = list(m.vertices[int(i)])
+                v[0] = [float(c) for c in V[int(i)] + n[k] * need[k]]
+                m.vertices[int(i)] = tuple(v)
+        write_pmx(path, m)
+        print(f'  {mat}: {int((gap < 0).sum())} vertices inside `{skin}` (deepest {-gap.min():.3f}), '
+              f'{int((need > 1e-5).sum())} moved out')
+    return post
+
+
+def fold_static(out):
+    """The host's helper bones nothing moves (prune.static), their weights onto the
+    bone they ride, then the deform chain again."""
+    from pmx import PMX
+    import fixrig
+    import prune
+    path = os.path.join(out, os.path.basename(out) + '.pmx')
+    names = prune.static(PMX(path))
+    prune.main(path, names)
+    fixrig.main([path])
+
+
+# 荷鲁斯's towel, a little whiter: its painted grey-brown patches read as dirt in a warm
+# scene, so nearly all their tint comes off, they sit 40% nearer the median, and the
+# whole is 12% brighter (median 219,212,211 -> about 240). A first pass at x1.06 with
+# 70% of the tint off still read grey beside the bathroom's walls.
+TOWEL_WHITE = own_sheet('浴衣_cloth', gain=(1.12, 1.12, 1.12), contrast=0.6, desat=0.9)
+
+
+# reze's head materials, as headgraft takes them by default
+REZE_TAKE = ['头发', 'face01', '齿', '口腔', '舌', '唇', 'eyebrow', 'eyelash', 'eyelash_crease', '目白', '瞳1', '瞳2']
+
+
 def gone(path):
     def post(out):
         import shutil
@@ -91,6 +296,31 @@ THOTH = {'皮肤': 'skin', '手': '手_skin', '指甲': '指甲_skin', '裤子':
          '裙带': '裙带_cloth', '裙带1': '裙带1_cloth', '胸口布': '胸口布_cloth', '胸口布1': '胸口布1_cloth',
          '头巾白': '头巾白_cloth', '头巾小白': '头巾小白_cloth', '衣花白': '衣花白_cloth', '衣花白1': '衣花白1_cloth',
          '手套': '手套_cloth', '袖子': '袖子_cloth'}
+
+def makima_iris(*mats):
+    """Makima's ringed gold iris painted onto reze's iris discs (`iris.py`, the painter
+    Makima's own eyes came from), each on a sheet named by its settings: the studio
+    caches textures by name."""
+    def post(out):
+        import hashlib
+        import iris
+        tag = hashlib.md5(repr((iris.RINGS, iris.GOLD)).encode()).hexdigest()[:6]
+        path = os.path.join(out, os.path.basename(out) + '.pmx')
+        for f in os.listdir(os.path.join(out, 'textures')):
+            if f.startswith('iris_'):
+                os.remove(os.path.join(out, 'textures', f))
+        from pmx import PMX
+        from pmxw import write_pmx
+        m = PMX(path)
+        old = {next(x for x in m.materials if x['name'] == mat)['tex'] for mat in mats}
+        for mat in mats:
+            iris.main(path, mat, f'iris_{mat}_{tag}.png')
+        m = PMX(path)
+        for i in sorted(old, reverse=True):      # reze's EYE.png, worn by nothing now
+            _drop_unused_texture(m, out, i)
+        write_pmx(path, m)
+    return post
+
 
 SWAPS = {
     'reze-instructor': dict(host=M + '【深空之眼】狂狮·塞赫麦特-危险教官/危险教官.pmx',
@@ -144,6 +374,9 @@ SWAPS = {
                    rename={'皮肤': 'skin', '袜子': '袜子_stockings', '裙带': '裙带_cloth', '裙布': '裙布_cloth',
                            '鞋子': '鞋子_cloth', '鞋子饰': '鞋子饰_metal', '腿环': '腿环_metal', '裤子': '裤子_cloth',
                            '外套': '外套_cloth', '外套饰': '外套饰_metal', '裙子': '裙子_cloth', '衣服': '衣服_cloth'}),
+    # reze in Makima's black qipao: the published makima-dress (qipaosimple.py) as the
+    # host, Makima's head and hair off by name, its reworked neck and back kept
+    'reze-makima-dress': dict(host=M + 'makima-dress/makima-dress.pmx'),
     'reze-ekshva': dict(host=M + '埃克什瓦/埃克什瓦1.0.pmx',
                         rename={'皮肤': 'skin', '衣服': '衣服_cloth', '衣服1': '衣服1_cloth', '裤子': '裤子_cloth',
                                 '帽子': '帽子_cloth', '胸口': '胸口_cloth', '腰带': '腰带_cloth',
@@ -166,6 +399,40 @@ SWAPS = {
     #   paintsplit.py <m> skin panty_cloth '^下半身$|TwistThigh|butt' --above 11.5 --below 14.4 --large 1000 --refine 3
     #   collide.py <m> bow --group 5 --with 2 --admit skirt   (her waist bow jittered on the torso capsule)
     #   feet.py <m>   (soles sank 0.35 into the floor; the toe IK target floated past the shoe)
+    # 荷鲁斯 浴袍, a towel over the bare body: a smaller figure (首 at 16.73) brought to
+    # current reze's ankle, hip and neck; her face is 1.06 times reze's, close enough to
+    # fit by the face. Every 头饰 is a hair ornament riding her hair bones or 頭.
+    # The towel keeps 荷鲁斯's own settings, its sheet a little whiter (TOWEL_WHITE); the
+    # skin gets a sheet of its own,
+    # brought to reze's tone, and reze's outline and toon.
+    # Her head keeps 荷鲁斯's own head size (head_scale=None: the face fit's scale), and
+    # her choker (`bozi`, on 首) comes with it.
+    'reze-towels': dict(host='../reze-design/Models/104402sp-荷鲁斯-浴袍/104402sp-荷鲁斯-浴袍.pmx',
+                        scale=lambda m: ratio_scale(m, to=M + 'reze/reze.pmx'),
+                        extra_drop=['刘海', '头饰', '头饰2', '头饰3', '头饰4'],
+                        rename={'皮肤': 'skin', '浴衣': '浴衣_cloth'},
+                        head_scale=None, take=REZE_TAKE + ['bozi'],
+                        post=[TOWEL_WHITE, own_sheet('skin', contrast=1.0, like='skin'),
+                              reze_settings(), rename_mats({'bozi': 'bozi_cloth'}),
+                              clear_of('bozi_cloth'), fold_static]),
+    # Makima's head, as published (public/models/makima, on reze's frame: her head's
+    # own base, 英招2.0, is gone), on the same towel body; her face keeps its own settings
+    'makima-towels': dict(host='../reze-design/Models/104402sp-荷鲁斯-浴袍/104402sp-荷鲁斯-浴袍.pmx',
+                          scale=lambda m: ratio_scale(m, to=M + 'reze/reze.pmx'),
+                          extra_drop=['刘海', '头饰', '头饰2', '头饰3', '头饰4'],
+                          rename={'皮肤': 'skin', '浴衣': '浴衣_cloth'},
+                          head=M + 'makima/makima.pmx', head_scale=None,
+                          take=['face01', '口腔', '舌头', '牙齿', '眉毛', '眼白', '眼睛', '眼睛_高光', '表情',
+                                'hair_front', 'hair_braid'],
+                          post=[TOWEL_WHITE, own_sheet('skin', contrast=1.0, like='skin'), reze_settings(only=['skin']),
+                                fold_static]),
+    # Makima with reze's face: her published model as the host, her body, hair and
+    # physics as they are; reze's face, mouth, brows and lashes fitted to her head, at
+    # her head's size, and reze's eyes wearing Makima's ringed iris
+    'reze-makima': dict(host=M + 'makima/makima.pmx',
+                        drop=['face01', '口腔', '舌头', '牙齿', '眉毛', '眼白', '眼睛', '眼睛_高光', '表情'],
+                        take=[t for t in REZE_TAKE if t != '头发'], head_scale=None,
+                        post=[makima_iris('瞳1', '瞳2')]),
     'reze-hela': dict(host=M + '119401-海拉-魔女见习夜/119401-海拉-魔女见习夜.pmx', scale=ratio_scale, seated=True,
                       extra_drop=['刘海'],
                       rename={'身体': 'skin', '衣裙': '衣裙_cloth', '饰品': '饰品_metal', '披风衣': '披风衣_cloth'},
@@ -190,7 +457,7 @@ def main(names=None):
             drop = [x['name'] for x in m.materials if headswap.HEAD.search(x['name'])] + s['extra_drop']
         headswap.main(s['host'], M + name, drop=drop, rename=s.get('rename'), head=s.get('head'), take=s.get('take'),
                       hat=s.get('hat'), wear=s.get('wear'), scale=s.get('scale'), trim=s.get('trim'),
-                      seated=s.get('seated', False))
+                      seated=s.get('seated', False), head_scale=s.get('head_scale', 1.0))
         for post in s.get('post', []):
             post(M + name)
 

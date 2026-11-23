@@ -71,6 +71,11 @@ class Fit:
     def __init__(self, head, host, scale=None, offset=None):
         gh, gs = groups(head), groups(host)
         A = np.array([v[0] for v in head.vertices])[np.unique(gh[FACE])]
+        if FACE not in gs and scale is not None and offset is not None:
+            # a host with no face at all (an outfit model): the placement is given
+            self.scale, self.shift = float(scale), np.asarray(offset, float)
+            print(f'head fit: scale {self.scale:.4f}, offset {np.round(self.shift, 3)} (given; host has no face)')
+            return
         B = np.array([v[0] for v in host.vertices])[np.unique(gs[FACE])]
         if scale is not None and offset is not None:
             # Given, when the caller already knows it. An ICP reads the host's face

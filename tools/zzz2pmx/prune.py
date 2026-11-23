@@ -210,6 +210,23 @@ def prune(m, force=()):
     return gone
 
 
+def static(m):
+    """Bones nothing ever moves against their parent: outside the standard skeleton
+    (no motion keys them), on no rigid body, not granted and no grant's source, no IK
+    bone, link or target. A host's helpers (`Bone_L_Knee_Move`, `Bone Spine01`...)
+    are this: their vertices only ride the parent, so folding their weights onto the
+    nearest bone that moves leaves every pose as it was, and the bone list shorter.
+    Pass the names to `prune` as `force`, then run `fixrig`: a weight folded onto
+    `左足` belongs on its `D` twin."""
+    moving = {r['bone'] for r in m.rigids if r['bone'] >= 0}
+    for i, b in enumerate(m.bones):
+        if 'grant' in b:
+            moving |= {i, b['grant'][0]}
+        if 'ik_target' in b:
+            moving |= {i, b['ik_target']} | {j for j, _ in b['ik_links']}
+    return [b['name'] for i, b in enumerate(m.bones) if b['name'] not in KEEP and i not in moving]
+
+
 def main(path, force=()):
     m = PMX(path)
     b, r, j = prune(m, force)
