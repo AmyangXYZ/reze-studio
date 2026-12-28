@@ -194,6 +194,9 @@
   --color-scrim: oklch(0.12 0.008 260 / 0.55);
   --color-line: oklch(1 0 0 / 0.1);
   --color-line-strong: oklch(1 0 0 / 0.16);
+  /* The timeline's markers: their flags, lines and the ticks on the scrub bar
+     (lib/markers.ts carries the same value for the canvas). */
+  --color-marker: oklch(85.2% 0.199 91.936);
 
   --radius-surface: 10px;
   --radius-interior: 6px;

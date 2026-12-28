@@ -27,17 +27,29 @@ import {
   type RefObject,
 } from "react"
 import { Eye, EyeOff, Scissors } from "lucide-react"
+import type { AnimationClip } from "reze-engine"
 import { Button } from "@/components/ui/button"
+import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuItem,
+  ContextMenuSeparator,
+  ContextMenuShortcut,
+  ContextMenuTrigger,
+} from "@/components/ui/context-menu"
 import { useStudioActions, useStudioSelector, projectOf } from "@/context/studio-context"
-import { usePlayback } from "@/context/playback-context"
+import { usePlayback, usePlaybackActions, usePlaybackFrameRef } from "@/context/playback-context"
+import type { Marker } from "@/lib/markers"
 import { useT } from "@/lib/i18n"
 import { registerClipDropTarget, useDraggingClipId } from "@/lib/clip-drag"
 import {
   addPlacement,
   addTrack,
   clipById,
+  duplicatePlacement,
   fitStart,
-  movePlacement,
+  makeUnique,
+  movePlacements,
   offsetOf,
   outOf,
   placementEnd,
@@ -47,12 +59,16 @@ import {
   splitPlacement,
   trimPlacement,
   type ClipId,
+  type LibraryClip,
   type Placement,
   type PlacementId,
   type Project,
   type Track,
 } from "@/lib/project"
-import { cn } from "@/lib/utils"
+import { cn, cloneAnimationClip, DEFAULT_STUDIO_CLIP_FRAMES } from "@/lib/utils"
+
+/** The platform's command key, as menus print it. */
+const MOD = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl+"
 
 /** One lane's height, and the ruler's. Both are fixed: the lanes form a grid
  *  with the ruler, and a grid whose rows vary is not one. */
@@ -72,24 +88,68 @@ type Drag =
   | { kind: "scrub" }
   | {
       kind: "move"
+      /** The block under the pointer; the rest of `ids` travels with it. */
       id: PlacementId
+      ids: PlacementId[]
       startX: number
       startY: number
       from: number
       laneIndex: number
+      /** Alt was held at the press: the drag lays down copies. */
+      copy: boolean
+      moved: boolean
+      /** A plain press on one block of a larger selection: without a drag it
+       *  becomes the whole selection. */
+      collapse: boolean
     }
   | { kind: "trim-in"; id: PlacementId; startX: number; from: number }
   | { kind: "trim-out"; id: PlacementId; startX: number; from: number }
 
+type Geometry = { start: number; in: number; out: number | null; laneIndex: number }
+
 /** Where a drag currently WOULD land, before it is committed. Held in state so
- *  the block follows the pointer; the project only changes on release, which is
+ *  the blocks follow the pointer; the project only changes on release, which is
  *  what keeps one gesture to one undo step. */
-type Preview = {
-  id: PlacementId
-  start: number
-  in: number
-  out: number | null
-  laneIndex: number
+type Preview = { items: Record<PlacementId, Geometry>; copy: boolean }
+
+/**
+ * Where a clip's keys are, as a filled outline along its length: one path in a
+ * box `bins` wide and 1 tall, a bin every two frames, cached per clip and
+ * re-made when its key count or length changes. A block shows the stretch of
+ * it that its trim plays.
+ */
+const densityCache = new WeakMap<AnimationClip, { sig: string; path: string; bins: number }>()
+function densityOf(clip: AnimationClip): { path: string; bins: number } {
+  let keys = 0
+  for (const track of clip.boneTracks.values()) keys += track.length
+  for (const track of clip.morphTracks.values()) keys += track.length
+  const frames = Math.max(1, clip.frameCount)
+  const sig = `${keys}:${frames}`
+  const cached = densityCache.get(clip)
+  if (cached && cached.sig === sig) return cached
+  const BINS = Math.max(64, Math.min(4000, Math.ceil(frames / 2)))
+  const bins = new Float32Array(BINS)
+  const add = (frame: number) => {
+    const b = Math.floor((frame / frames) * BINS)
+    if (b >= 0 && b < BINS) bins[b]++
+  }
+  for (const track of clip.boneTracks.values()) for (const k of track) add(k.frame)
+  for (const track of clip.morphTracks.values()) for (const k of track) add(k.frame)
+  let max = 0
+  for (const v of bins) if (v > max) max = v
+  let path = "M0 1"
+  if (max > 0) {
+    for (let b = 0; b < BINS; b++) {
+      // A square root, so a quiet stretch still shows beside a busy one; the
+      // tallest bin reaches two thirds of the block, under its name.
+      const y = (1 - 0.66 * Math.sqrt(bins[b] / max)).toFixed(3)
+      path += `V${y}H${b + 1}`
+    }
+  }
+  path += `V1Z`
+  const made = { sig, path, bins: BINS }
+  densityCache.set(clip, made)
+  return made
 }
 
 export interface ArrangeViewProps {
@@ -102,6 +162,10 @@ export interface ArrangeViewProps {
   playheadRef: RefObject<HTMLDivElement | null>
   /** Leave the arrangement and edit this placement's keyframes. */
   onEditPlacement: (id: PlacementId) => void
+  /** The arrangement's markers, sorted by frame. */
+  markers: readonly Marker[]
+  /** A press on a marker's flag: the playhead goes there and its editor opens. */
+  onPickMarker: (frame: number) => void
 }
 
 export const ArrangeView = memo(function ArrangeView({
@@ -111,6 +175,8 @@ export const ArrangeView = memo(function ArrangeView({
   frameCount,
   playheadRef,
   onEditPlacement,
+  markers,
+  onPickMarker,
 }: ArrangeViewProps) {
   const t = useT()
   const library = useStudioSelector((s) => s.library)
@@ -120,8 +186,22 @@ export const ArrangeView = memo(function ArrangeView({
   const selectedPlacementIds = useStudioSelector((s) => s.selectedPlacementIds)
   const { commitProject, setSelectedPlacements } = useStudioActions()
   const { currentFrame, setCurrentFrame, setPlaying } = usePlayback()
+  const splitAtPlayhead = useSplitAtPlayhead()
+  const duplicateSelected = useDuplicateSelectedPlacements()
+  const removeSelected = useRemoveSelectedPlacements()
 
   const project = useMemo(() => projectOf({ library, tracks, clipDisplayName }), [library, tracks, clipDisplayName])
+  /** Every block with the lane it sits on. */
+  const placed = useMemo(
+    () => tracks.flatMap((track, laneIndex) => track.placements.map((placement) => ({ placement, laneIndex }))),
+    [tracks],
+  )
+  /** How many blocks play each clip: an edit to one of them reaches the rest. */
+  const uses = useMemo(() => {
+    const count = new Map<ClipId, number>()
+    for (const { placement } of placed) count.set(placement.clipId, (count.get(placement.clipId) ?? 0) + 1)
+    return count
+  }, [placed])
 
   const drag = useRef<Drag | null>(null)
   const [preview, setPreview] = useState<Preview | null>(null)
@@ -141,7 +221,9 @@ export const ArrangeView = memo(function ArrangeView({
    * The pointer can reach it before it exists because the hit test already
    * reads one lane past the end; `tracks.length` is its index.
    */
-  const phantomVisible = dropAt?.laneIndex === tracks.length || preview?.laneIndex === tracks.length
+  const phantomVisible =
+    dropAt?.laneIndex === tracks.length ||
+    (preview != null && Object.values(preview.items).some((g) => g.laneIndex === tracks.length))
 
   const toX = useCallback(
     (frame: number) => labelWidth + frame * pxPerFrame - scrollX,
@@ -157,20 +239,20 @@ export const ArrangeView = memo(function ArrangeView({
     [labelWidth, pxPerFrame, scrollX],
   )
 
-/**
-   * The nearest thing worth landing on: the playhead, the start, and every
-   * other block's two ends.
+  /**
+   * The nearest thing worth landing on: the playhead, the start, a marker, and
+   * every other block's two ends.
    *
    * Always on, with no switch. The pull is measured in PIXELS, so it shrinks to
    * nothing as you zoom in — six pixels is forty frames at the far end of the
    * range and less than one frame at the near end. A control for turning it off
    * was a control for a problem the pixel measure already solves.
    *
-   * `exclude` is the block being dragged. Without it a trim would snap the edge
+   * `exclude` is what is being dragged. Without it a trim would snap the edge
    * to where that same edge already is, and nothing would move.
    */
   const snapped = useCallback(
-    (frame: number, exclude?: PlacementId) => {
+    (frame: number, exclude?: ReadonlySet<PlacementId>) => {
       const reach = pxPerFrame > 0 ? SNAP_PX / pxPerFrame : 0
       let best = Math.round(frame)
       let bestDistance = reach
@@ -183,9 +265,10 @@ export const ArrangeView = memo(function ArrangeView({
       }
       consider(0)
       consider(Math.round(currentFrame))
+      for (const m of markers) consider(m.frame)
       for (const track of tracks) {
         for (const p of track.placements) {
-          if (p.id === exclude) continue
+          if (exclude?.has(p.id)) continue
           const lib = clipById(project, p.clipId)
           if (!lib) continue
           consider(p.start)
@@ -194,54 +277,56 @@ export const ArrangeView = memo(function ArrangeView({
       }
       return Math.round(best)
     },
-    [pxPerFrame, currentFrame, tracks, project],
+    [pxPerFrame, currentFrame, markers, tracks, project],
   )
 
   // ── Gestures ────────────────────────────────────────────────────────────
 
   const onBlockPointerDown = useCallback(
-    (placement: Placement, laneIndex: number, edge: "in" | "out" | null) => (e: ReactPointerEvent<HTMLDivElement>) => {
+    (placement: Placement, laneIndex: number, edge: "in" | "out" | null) => (e: ReactPointerEvent<HTMLElement>) => {
+      const already = selectedPlacementIds.includes(placement.id)
+      if (e.button === 2) {
+        // The menu acts on the selection, so the block under the pointer joins
+        // it, or becomes it.
+        e.stopPropagation()
+        if (!already) setSelectedPlacements([placement.id])
+        return
+      }
       if (e.button !== 0) return
       e.preventDefault()
       e.stopPropagation()
-      e.currentTarget.setPointerCapture(e.pointerId)
       const lib = clipById(project, placement.clipId)
       if (!lib) return
-      setSelectedPlacements(
-        e.shiftKey && !selectedPlacementIds.includes(placement.id)
-          ? [...selectedPlacementIds, placement.id]
-          : [placement.id],
-      )
-      drag.current =
-        edge === "in"
-          ? {
-              kind: "trim-in",
-              id: placement.id,
-              startX: e.clientX,
-              from: placement.in,
-            }
-          : edge === "out"
-            ? {
-                kind: "trim-out",
-                id: placement.id,
-                startX: e.clientX,
-                from: outOf(placement, lib.clip),
-              }
-            : {
-                kind: "move",
-                id: placement.id,
-                startX: e.clientX,
-                startY: e.clientY,
-                from: placement.start,
-                laneIndex,
-              }
-      setPreview({
+      if (edge) {
+        e.currentTarget.setPointerCapture(e.pointerId)
+        setSelectedPlacements([placement.id])
+        drag.current =
+          edge === "in"
+            ? { kind: "trim-in", id: placement.id, startX: e.clientX, from: placement.in }
+            : { kind: "trim-out", id: placement.id, startX: e.clientX, from: outOf(placement, lib.clip) }
+        return
+      }
+      // Shift adds a block to the selection or takes it out; a press on a
+      // block already selected keeps the selection, so the group can be moved.
+      if (e.shiftKey && already) {
+        setSelectedPlacements(selectedPlacementIds.filter((id) => id !== placement.id))
+        return
+      }
+      const ids = e.shiftKey ? [...selectedPlacementIds, placement.id] : already ? selectedPlacementIds : [placement.id]
+      setSelectedPlacements(ids)
+      e.currentTarget.setPointerCapture(e.pointerId)
+      drag.current = {
+        kind: "move",
         id: placement.id,
-        start: placement.start,
-        in: placement.in,
-        out: placement.out,
+        ids,
+        startX: e.clientX,
+        startY: e.clientY,
+        from: placement.start,
         laneIndex,
-      })
+        copy: e.altKey,
+        moved: false,
+        collapse: !e.shiftKey && already && selectedPlacementIds.length > 1,
+      }
     },
     [project, selectedPlacementIds, setSelectedPlacements],
   )
@@ -262,59 +347,70 @@ export const ArrangeView = memo(function ArrangeView({
         scrubTo(e.clientX)
         return
       }
-      const found = tracks.flatMap((tr, i) => tr.placements.map((p) => ({ p, i }))).find((x) => x.p.id === d.id)
-      if (!found) return
-      const lib = clipById(project, found.p.clipId)
-      if (!lib) return
       const dx = (e.clientX - d.startX) / pxPerFrame
 
       if (d.kind === "move") {
-        const start = Math.max(0, snapped(d.from + dx, d.id))
+        // A press that has not travelled is a click, and picks.
+        if (!d.moved && Math.abs(e.clientX - d.startX) < 3 && Math.abs(e.clientY - d.startY) < 3) return
+        d.moved = true
+        const group = placed.filter((x) => d.ids.includes(x.placement.id))
+        if (group.length === 0) return
+        // The block in hand snaps; the others keep their distance from it.
+        const exclude = d.copy ? undefined : new Set(d.ids)
+        const earliest = Math.min(...group.map((g) => g.placement.start))
+        const delta = Math.max(Math.max(0, snapped(d.from + dx, exclude)) - d.from, -earliest)
         // Which lane the pointer is over, not how far it has travelled: lanes
         // are a list, and a drag that crosses two of them should land on the
         // one under the cursor rather than two below where it started.
         const el = lanesRef.current
-        let laneIndex = d.laneIndex
+        let laneDelta = 0
         if (el) {
           const rect = el.getBoundingClientRect()
           const y = e.clientY - rect.top - RULER_H
-          laneIndex = Math.max(0, Math.min(tracks.length, Math.floor(y / LANE_H)))
+          const over = Math.max(0, Math.min(tracks.length, Math.floor(y / LANE_H)))
+          const top = Math.min(...group.map((g) => g.laneIndex))
+          const bottom = Math.max(...group.map((g) => g.laneIndex))
+          laneDelta = Math.max(-top, Math.min(tracks.length - bottom, over - d.laneIndex))
         }
         setPreview({
-          id: d.id,
-          start,
-          in: found.p.in,
-          out: found.p.out,
-          laneIndex,
+          copy: d.copy,
+          items: Object.fromEntries(
+            group.map((g) => [
+              g.placement.id,
+              {
+                start: g.placement.start + delta,
+                in: g.placement.in,
+                out: g.placement.out,
+                laneIndex: g.laneIndex + laneDelta,
+              },
+            ]),
+          ),
         })
         return
       }
 
+      const found = placed.find((x) => x.placement.id === d.id)
+      if (!found) return
+      const p = found.placement
+      const lib = clipById(project, p.clipId)
+      if (!lib) return
       const full = Math.max(1, lib.clip.frameCount)
-      const offset = offsetOf(found.p)
+      const offset = offsetOf(p)
+      const wanted = snapped(d.from + dx + offset, new Set([d.id])) - offset
       if (d.kind === "trim-in") {
-        const wanted = snapped(d.from + dx + offset, d.id) - offset
-        const nextIn = Math.max(0, Math.min(wanted, outOf(found.p, lib.clip) - 1))
+        const nextIn = Math.max(0, Math.min(wanted, outOf(p, lib.clip) - 1))
         setPreview({
-          id: d.id,
-          start: Math.max(0, found.p.start + (nextIn - found.p.in)),
-          in: nextIn,
-          out: found.p.out,
-          laneIndex: found.i,
+          copy: false,
+          items: {
+            [d.id]: { start: Math.max(0, p.start + (nextIn - p.in)), in: nextIn, out: p.out, laneIndex: found.laneIndex },
+          },
         })
         return
       }
-      const wanted = snapped(d.from + dx + offset, d.id) - offset
-      const nextOut = Math.max(found.p.in + 1, Math.min(wanted, full))
-      setPreview({
-        id: d.id,
-        start: found.p.start,
-        in: found.p.in,
-        out: nextOut,
-        laneIndex: found.i,
-      })
+      const nextOut = Math.max(p.in + 1, Math.min(wanted, full))
+      setPreview({ copy: false, items: { [d.id]: { start: p.start, in: p.in, out: nextOut, laneIndex: found.laneIndex } } })
     },
-    [tracks, project, pxPerFrame, snapped, scrubTo],
+    [placed, tracks, project, pxPerFrame, snapped, scrubTo],
   )
 
   const onPointerUp = useCallback(
@@ -328,19 +424,29 @@ export const ArrangeView = memo(function ArrangeView({
       } catch {
         // Already released.
       }
-      if (!d || d.kind === "scrub" || !p) return
+      if (!d || d.kind === "scrub") return
       if (d.kind === "move") {
+        if (!d.moved || !p) {
+          if (d.collapse) setSelectedPlacements([d.id])
+          return
+        }
         // Same rule as a drop from the library: a block dragged past the last
         // lane makes the next one.
-        const onPhantom = p.laneIndex >= tracks.length
-        const base = onPhantom ? addTrack(project) : { project, trackId: tracks[p.laneIndex]?.id }
-        if (!base.trackId) return
-        commitProject(movePlacement(base.project, d.id, p.start, base.trackId))
+        const moved = movePlacements(
+          project,
+          Object.entries(p.items).map(([id, g]) => ({ id, start: g.start, laneIndex: g.laneIndex })),
+          p.copy,
+        )
+        if (moved.project === project) return
+        commitProject(moved.project)
+        setSelectedPlacements(moved.ids)
         return
       }
-      commitProject(trimPlacement(project, d.id, d.kind === "trim-in" ? { in: p.in } : { out: p.out ?? undefined }))
+      const g = p?.items[d.id]
+      if (!g) return
+      commitProject(trimPlacement(project, d.id, d.kind === "trim-in" ? { in: g.in } : { out: g.out ?? undefined }))
     },
-    [preview, tracks, project, commitProject],
+    [preview, project, commitProject, setSelectedPlacements],
   )
 
   // ── Taking a clip from the library ──────────────────────────────────────
@@ -370,7 +476,7 @@ export const ArrangeView = memo(function ArrangeView({
       const at = fitStart(project, lane, wanted, Math.max(1, lib.clip.frameCount))
       return at == null ? null : { laneIndex, start: at }
     },
-    [labelWidth, tracks, project, snapped, toFrame],
+    [tracks, project, snapped, toFrame],
   )
 
   // Read by the drop target, which is registered once and must not be
@@ -424,13 +530,137 @@ export const ArrangeView = memo(function ArrangeView({
     return out
   }, [pxPerFrame, scrollX, frameCount, labelWidth])
 
-  const laneOf = (trackIndex: number, placement: Placement) =>
-    preview && preview.id === placement.id ? preview.laneIndex : trackIndex
+  // ── Blocks ──────────────────────────────────────────────────────────────
+  /** What is drawn: every block where the drag has it, and during an Alt-drag
+   *  the copies in the air beside the originals they came from. */
+  type Drawn = { key: string; placement: Placement; lib: LibraryClip; laneIndex: number; geometry: Geometry; ghost: boolean }
+  const drawn: Drawn[] = placed.flatMap(({ placement, laneIndex }) => {
+    const lib = clipById(project, placement.clipId)
+    if (!lib) return []
+    const own: Geometry = { start: placement.start, in: placement.in, out: placement.out, laneIndex }
+    const moved = preview?.items[placement.id]
+    if (!moved) return [{ key: placement.id, placement, lib, laneIndex, geometry: own, ghost: false }]
+    if (!preview.copy) return [{ key: placement.id, placement, lib, laneIndex: moved.laneIndex, geometry: moved, ghost: false }]
+    return [
+      { key: placement.id, placement, lib, laneIndex, geometry: own, ghost: false },
+      { key: `${placement.id}:copy`, placement, lib, laneIndex: moved.laneIndex, geometry: moved, ghost: true },
+    ]
+  })
 
-  const geometryOf = (placement: Placement, clipFrames: number) => {
-    const p = preview && preview.id === placement.id ? preview : placement
-    const out = p.out ?? Math.max(1, clipFrames)
-    return { start: p.start, length: Math.max(1, out - p.in) }
+  const playhead = Math.round(currentFrame)
+
+  const renderBlock = ({ key, placement, lib, laneIndex, geometry, ghost }: Drawn, muted: boolean) => {
+    const full = Math.max(1, lib.clip.frameCount)
+    const out = geometry.out ?? full
+    const length = Math.max(1, out - geometry.in)
+    const start = geometry.start
+    const isActive = placement.id === activePlacementId
+    const isSelected = ghost || selectedPlacementIds.includes(placement.id)
+    const trimmed = placement.in > 0 || placement.out != null
+    const count = uses.get(placement.clipId) ?? 1
+    const style = { left: toX(start) - labelWidth, width: Math.max(2, length * pxPerFrame) }
+    const density = densityOf(lib.clip)
+    const body = (
+      <>
+        {/* Where its keys are, along the stretch the trim plays. */}
+        <svg
+          aria-hidden
+          className="pointer-events-none absolute inset-0 size-full text-blue-400 opacity-40"
+          viewBox={`${(geometry.in / full) * density.bins} 0 ${(length / full) * density.bins} 1`}
+          preserveAspectRatio="none"
+        >
+          <path d={density.path} fill="currentColor" />
+        </svg>
+        {trimmed ? <Scissors className="relative size-2.5 shrink-0 text-blue-200" /> : null}
+        <span className="relative min-w-0 flex-1 truncate">{lib.name}</span>
+        {count > 1 ? (
+          <span className="relative shrink-0 tabular-nums text-muted-foreground" title={t.arrange.shared(count)}>
+            ×{count}
+          </span>
+        ) : null}
+      </>
+    )
+    const look = cn(
+      "absolute inset-y-[3px] flex touch-none items-center gap-1 overflow-hidden rounded-chip border px-1.5 font-mono text-[11px]",
+      isSelected
+        ? "border-blue-400 bg-blue-400/35 text-foreground"
+        : "border-blue-400/50 bg-blue-400/20 text-foreground hover:bg-blue-400/30",
+      isActive && !ghost && "ring-1 ring-inset ring-blue-300",
+      muted && "opacity-40",
+    )
+    if (ghost) {
+      return (
+        <div key={key} className={cn(look, "pointer-events-none z-10 border-dashed")} style={style}>
+          {body}
+        </div>
+      )
+    }
+    const inside = playhead > start && playhead < start + length
+    const local = playhead - (start - geometry.in)
+    return (
+      <ContextMenu key={key}>
+        <ContextMenuTrigger asChild>
+          <div
+            onPointerDown={onBlockPointerDown(placement, laneIndex, null)}
+            onDoubleClick={() => onEditPlacement(placement.id)}
+            title={`${lib.name} · ${start}–${start + length}`}
+            className={cn(look, "cursor-grab active:cursor-grabbing")}
+            style={style}
+          >
+            {/* Edge grips. Their own elements so the cursor changes
+                before the click, rather than the block guessing from
+                the pointer's offset once it has already started. */}
+            <span
+              onPointerDown={onBlockPointerDown(placement, laneIndex, "in")}
+              className="absolute inset-y-0 left-0 z-10 cursor-ew-resize"
+              style={{ width: EDGE }}
+            />
+            <span
+              onPointerDown={onBlockPointerDown(placement, laneIndex, "out")}
+              className="absolute inset-y-0 right-0 z-10 cursor-ew-resize"
+              style={{ width: EDGE }}
+            />
+            {body}
+          </div>
+        </ContextMenuTrigger>
+        <ContextMenuContent>
+          <ContextMenuItem onSelect={() => onEditPlacement(placement.id)}>{t.arrange.editKeys}</ContextMenuItem>
+          <ContextMenuSeparator />
+          <ContextMenuItem onSelect={splitAtPlayhead}>
+            {t.arrange.splitAtPlayhead}
+            <ContextMenuShortcut>S</ContextMenuShortcut>
+          </ContextMenuItem>
+          <ContextMenuItem
+            disabled={!inside}
+            onSelect={() => commitProject(trimPlacement(project, placement.id, { in: local }))}
+          >
+            {t.arrange.trimStart}
+          </ContextMenuItem>
+          <ContextMenuItem
+            disabled={!inside}
+            onSelect={() => commitProject(trimPlacement(project, placement.id, { out: local }))}
+          >
+            {t.arrange.trimEnd}
+          </ContextMenuItem>
+          <ContextMenuSeparator />
+          <ContextMenuItem onSelect={duplicateSelected}>
+            {t.arrange.duplicate}
+            <ContextMenuShortcut>{MOD}D</ContextMenuShortcut>
+          </ContextMenuItem>
+          <ContextMenuItem
+            disabled={count < 2}
+            onSelect={() => commitProject(makeUnique(project, placement.id, cloneAnimationClip))}
+          >
+            {t.arrange.makeUnique}
+          </ContextMenuItem>
+          <ContextMenuSeparator />
+          <ContextMenuItem variant="destructive" onSelect={removeSelected}>
+            {t.arrange.remove}
+            <ContextMenuShortcut>⌫</ContextMenuShortcut>
+          </ContextMenuItem>
+        </ContextMenuContent>
+      </ContextMenu>
+    )
   }
 
   return (
@@ -473,6 +703,29 @@ export const ArrangeView = memo(function ArrangeView({
               <span className="pl-1">{f}</span>
             </span>
           ))}
+          {/* Markers: a flag on the ruler, its name beside it. */}
+          {markers.map((m) => (
+            <Button
+              key={m.frame}
+              type="button"
+              variant="ghost"
+              title={m.name}
+              aria-label={m.name ?? String(m.frame)}
+              onPointerDown={(e) => {
+                e.stopPropagation()
+                if (e.button === 0) onPickMarker(m.frame)
+              }}
+              className="absolute bottom-0 z-10 flex h-3 w-auto min-w-0 items-center gap-0 rounded-none p-0 hover:bg-transparent dark:hover:bg-transparent"
+              style={{ left: toX(m.frame) - labelWidth - 3.5 }}
+            >
+              <span className="block h-[9px] w-[7px] bg-marker [clip-path:polygon(0_0,100%_0,100%_66%,50%_100%,0_66%)]" />
+              {m.name ? (
+                <span className="-ml-px mb-px rounded-r-[3px] bg-marker px-1 font-mono text-[10px] font-medium leading-[11px] text-[#0f0f12]">
+                  {m.name}
+                </span>
+              ) : null}
+            </Button>
+          ))}
         </div>
       </div>
 
@@ -499,66 +752,11 @@ export const ArrangeView = memo(function ArrangeView({
                 <span className="truncate">{draggedClip.name}</span>
               </div>
             ) : null}
-            {tracks.flatMap((source, sourceIndex) =>
-              source.placements.map((placement) => {
-                if (laneOf(sourceIndex, placement) !== trackIndex) return null
-                const lib = clipById(project, placement.clipId)
-                if (!lib) return null
-                const { start, length } = geometryOf(placement, lib.clip.frameCount)
-                const isActive = placement.id === activePlacementId
-                const isSelected = selectedPlacementIds.includes(placement.id)
-                const trimmed = placement.in > 0 || placement.out != null
-                return (
-                  <div
-                    key={placement.id}
-                    onPointerDown={onBlockPointerDown(placement, trackIndex, null)}
-                    onDoubleClick={() => onEditPlacement(placement.id)}
-                    title={`${lib.name} · ${start}–${start + length}`}
-                    className={cn(
-                      "absolute inset-y-[3px] flex touch-none items-center gap-1 overflow-hidden rounded-chip border px-1.5 font-mono text-[11px]",
-                      "cursor-grab active:cursor-grabbing",
-                      isSelected
-                        ? "border-blue-400 bg-blue-400/35 text-foreground"
-                        : "border-blue-400/50 bg-blue-400/20 text-foreground hover:bg-blue-400/30",
-                      isActive && "ring-1 ring-inset ring-blue-300",
-                      track.mute && "opacity-40",
-                    )}
-                    style={{
-                      left: toX(start) - labelWidth,
-                      width: Math.max(2, length * pxPerFrame),
-                    }}
-                  >
-                    {/* Edge grips. Their own elements so the cursor changes
-                        before the click, rather than the block guessing from
-                        the pointer's offset once it has already started. */}
-                    <span
-                      onPointerDown={onBlockPointerDown(placement, trackIndex, "in")}
-                      className="absolute inset-y-0 left-0 z-10 cursor-ew-resize"
-                      style={{ width: EDGE }}
-                    />
-                    <span
-                      onPointerDown={onBlockPointerDown(placement, trackIndex, "out")}
-                      className="absolute inset-y-0 right-0 z-10 cursor-ew-resize"
-                      style={{ width: EDGE }}
-                    />
-                    {trimmed ? <Scissors className="size-2.5 shrink-0 text-blue-200" /> : null}
-                    <span className="min-w-0 flex-1 truncate">{lib.name}</span>
-                  </div>
-                )
-              }),
-            )}
+            {drawn.filter((d) => d.laneIndex === trackIndex).map((d) => renderBlock(d, track.mute))}
           </Lane>
         ))}
         {phantomVisible ? (
-          <div
-            className={cn(
-              "flex border-b border-dashed border-line-strong",
-              dropAt?.laneIndex === tracks.length || preview?.laneIndex === tracks.length
-                ? "bg-blue-400/[0.06]"
-                : null,
-            )}
-            style={{ height: LANE_H }}
-          >
+          <div className="flex border-b border-dashed border-line-strong bg-blue-400/[0.06]" style={{ height: LANE_H }}>
             <div
               className="flex shrink-0 items-center border-r border-line-strong px-2 font-mono text-[11px] text-muted-foreground"
               style={{ width: labelWidth }}
@@ -566,22 +764,7 @@ export const ArrangeView = memo(function ArrangeView({
               {tracks.length + 1}
             </div>
             <div className="relative min-w-0 flex-1 overflow-hidden">
-              {preview && preview.laneIndex === tracks.length
-                ? (() => {
-                    const found = tracks.flatMap((tr) => tr.placements).find((p) => p.id === preview.id)
-                    const lib = found ? clipById(project, found.clipId) : null
-                    if (!found || !lib) return null
-                    const { start, length } = geometryOf(found, lib.clip.frameCount)
-                    return (
-                      <div
-                        className="pointer-events-none absolute inset-y-[3px] flex items-center gap-1 overflow-hidden rounded-chip border border-blue-400 bg-blue-400/35 px-1.5 font-mono text-[11px] text-foreground"
-                        style={{ left: toX(start) - labelWidth, width: Math.max(2, length * pxPerFrame) }}
-                      >
-                        <span className="min-w-0 flex-1 truncate">{lib.name}</span>
-                      </div>
-                    )
-                  })()
-                : null}
+              {drawn.filter((d) => d.laneIndex === tracks.length).map((d) => renderBlock({ ...d, ghost: true }, false))}
               {dropAt?.laneIndex === tracks.length && draggedClip ? (
                 <div
                   className="pointer-events-none absolute inset-y-[3px] z-10 flex items-center overflow-hidden rounded-chip border border-dashed border-blue-400 bg-blue-400/20 px-1.5 font-mono text-[11px] text-blue-200"
@@ -597,6 +780,17 @@ export const ArrangeView = memo(function ArrangeView({
           </div>
         ) : null}
       </div>
+
+      {/* Markers — a line down every lane */}
+      {markers.map((m) =>
+        toX(m.frame) >= labelWidth ? (
+          <div
+            key={m.frame}
+            className="pointer-events-none absolute bottom-0 z-10 w-px bg-marker opacity-85"
+            style={{ left: toX(m.frame), top: RULER_H }}
+          />
+        ) : null,
+      )}
 
       {/* Playhead — one line, moved by the playback loop without React */}
       <div
@@ -835,4 +1029,89 @@ export function useActiveOffset(): number {
     }
     return 0
   }, [tracks, activePlacementId])
+}
+
+/** Lay a copy of every selected block after it, and select the copies. */
+export function useDuplicateSelectedPlacements(): () => void {
+  const library = useStudioSelector((s) => s.library)
+  const tracks = useStudioSelector((s) => s.tracks)
+  const clipDisplayName = useStudioSelector((s) => s.clipDisplayName)
+  const selectedPlacementIds = useStudioSelector((s) => s.selectedPlacementIds)
+  const { commitProject, setSelectedPlacements } = useStudioActions()
+  return useCallback(() => {
+    let project = projectOf({ library, tracks, clipDisplayName })
+    const copies: PlacementId[] = []
+    for (const id of selectedPlacementIds) {
+      const made = duplicatePlacement(project, id)
+      if (made.placementId == null) continue
+      project = made.project
+      copies.push(made.placementId)
+    }
+    if (copies.length === 0) return
+    commitProject(project)
+    setSelectedPlacements(copies)
+  }, [library, tracks, clipDisplayName, selectedPlacementIds, commitProject, setSelectedPlacements])
+}
+
+/**
+ * The arrangement's keys beyond the clipboard: S splits at the playhead,
+ * Cmd/Ctrl+D duplicates, Cmd/Ctrl+A selects every block, Escape clears the
+ * selection, the arrows step a frame and with Shift go to the previous or next
+ * block edge. Returns whether the key was one of them.
+ */
+export function useArrangeKeys(): (e: KeyboardEvent) => boolean {
+  const frameCount = Math.max(useArrangementEnd(), DEFAULT_STUDIO_CLIP_FRAMES)
+  const library = useStudioSelector((s) => s.library)
+  const tracks = useStudioSelector((s) => s.tracks)
+  const { setSelectedPlacements } = useStudioActions()
+  const { setCurrentFrame, setPlaying } = usePlaybackActions()
+  const frameRef = usePlaybackFrameRef()
+  const split = useSplitAtPlayhead()
+  const duplicate = useDuplicateSelectedPlacements()
+  return useCallback(
+    (e: KeyboardEvent) => {
+      const mod = e.metaKey || e.ctrlKey
+      const key = e.key.toLowerCase()
+      if (mod && key === "d") {
+        duplicate()
+        return true
+      }
+      if (mod && key === "a") {
+        setSelectedPlacements(tracks.flatMap((track) => track.placements.map((p) => p.id)))
+        return true
+      }
+      if (mod || e.altKey) return false
+      if (key === "s") {
+        split()
+        return true
+      }
+      if (e.key === "Escape") {
+        setSelectedPlacements([])
+        return true
+      }
+      if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return false
+      const at = Math.round(frameRef.current)
+      const back = e.key === "ArrowLeft"
+      let to = back ? Math.max(0, at - 1) : Math.min(frameCount, at + 1)
+      if (e.shiftKey) {
+        const edges = new Set<number>([0])
+        for (const track of tracks) {
+          for (const p of track.placements) {
+            const lib = library.find((c) => c.id === p.clipId)
+            if (!lib) continue
+            edges.add(p.start)
+            edges.add(p.start + placementLength(p, lib.clip))
+          }
+        }
+        const sorted = [...edges].sort((a, b) => a - b)
+        const edge = back ? [...sorted].reverse().find((f) => f < at) : sorted.find((f) => f > at)
+        if (edge == null) return true
+        to = edge
+      }
+      setPlaying(false)
+      setCurrentFrame(to)
+      return true
+    },
+    [library, tracks, frameCount, frameRef, split, duplicate, setSelectedPlacements, setCurrentFrame, setPlaying],
+  )
 }

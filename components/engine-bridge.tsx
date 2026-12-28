@@ -25,6 +25,7 @@ import { useStudioStatusActions } from "@/components/studio-status"
 import { autoClassifyMaterials } from "@/lib/materials"
 import { clipRetainedForModel, emptyStudioClip, interpolationTemplateForFrame, readLocalPoseAfterSeek } from "@/lib/utils"
 import { loadDraft, type StoredTimelineView } from "@/lib/draft"
+import { markersFrom } from "@/lib/markers"
 import { useEngineClip } from "@/lib/engine-sync"
 import { useActiveOffset } from "@/components/arrange-view"
 import { clearModelUpload, loadModelUpload } from "@/lib/model-store"
@@ -46,8 +47,9 @@ import { clearModelUpload, loadModelUpload } from "@/lib/model-store"
 const ASSETS = process.env.NODE_ENV === "production" ? "https://assets.reze.one/demo/reze-studio" : ""
 
 /** The cast, shared by every site — its own name under demo/ rather than a
- *  copy in each site's folder, so retuning the figure is one upload. */
-export const MODEL_PATH = "https://assets.reze.one/demo/reze/reze.pmx"
+ *  copy in each site's folder, so retuning the figure is one upload. The path
+ *  is the version (reze-design's lib/default-scene.ts names the same one). */
+export const MODEL_PATH = "https://assets.reze.one/demo/reze-v12/reze.pmx"
 export const VMD_PATH = `${ASSETS}/animations/Classic.vmd`
 /** The shot and the song that ship with the demo motion — one scene, so they
  *  arrive together on a fresh boot rather than leaving the dance unscored. */
@@ -180,6 +182,7 @@ export function EngineBridge({
     setIkEnabled,
     replaceCameraTrack,
     setCameraSelected,
+    setMarkers,
   } = useStudioActions()
   const { currentFrame, setCurrentFrame, playing, setPlaying } = usePlayback()
   const playbackFrameRef = usePlaybackFrameRef()
@@ -571,6 +574,7 @@ export function EngineBridge({
               )
             }
             if (draft.timelineView) setTimelineView(draft.timelineView)
+            setMarkers(markersFrom(draft.markers))
             requestAnimationFrame(() => engine.resetPhysics())
           } catch (e) {
             console.warn("[boot] stored draft failed to restore", e)

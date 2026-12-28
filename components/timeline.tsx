@@ -14,6 +14,7 @@ import {
   ChevronRight,
   ChevronsLeft,
   ChevronsRight,
+  Flag,
   Pause,
   Play,
   Scissors,
@@ -21,6 +22,9 @@ import {
   ZoomOut,
 } from "lucide-react"
 import { Button } from "@/components/ui/button"
+import { Input } from "@/components/ui/input"
+import { Popover, PopoverAnchor, PopoverContent } from "@/components/ui/popover"
+import { MARKER_COLOR, MARKER_TEXT, neighbourMarker, toggleMarker, type Marker } from "@/lib/markers"
 import { cn, monoFont, DEFAULT_STUDIO_CLIP_FRAMES } from "@/lib/utils"
 import { useT, type Dictionary } from "@/lib/i18n"
 import {
@@ -34,7 +38,7 @@ import {
   useSplitAtPlayhead,
 } from "@/components/arrange-view"
 import { useStudioActions, useStudioSelector, type SelectedKeyframe } from "@/context/studio-context"
-import { usePlayback } from "@/context/playback-context"
+import { usePlayback, usePlaybackFrameRef } from "@/context/playback-context"
 import type { AnimationClip, BoneKeyframe, CameraKeyframe, MorphKeyframe } from "reze-engine"
 import { bezierInterpolate, Quat } from "reze-engine"
 import {
@@ -301,11 +305,14 @@ function TransportFrameSlider({
   onChange,
   thumbRef,
   label,
+  markers,
 }: {
   frameCount: number
   value: number
   onChange: (f: number) => void
   label: string
+  /** Drawn as ticks along the bar; a press near one lands on it. */
+  markers: readonly Marker[]
   /** Handed to the playback loop, which writes `left` straight onto the thumb.
    *  React state stops updating during playback by design — the transport is
    *  driven imperatively — so without this the thumb sits still for the whole
@@ -320,10 +327,12 @@ function TransportFrameSlider({
       const el = trackRef.current
       if (!el || frameCount <= 0) return
       const rect = el.getBoundingClientRect()
-      const t = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(rect.width, 1)))
-      onChange(Math.round(t * frameCount))
+      const x = clientX - rect.left
+      const t = Math.max(0, Math.min(1, x / Math.max(rect.width, 1)))
+      const near = markers.find((m) => Math.abs((m.frame / frameCount) * rect.width - x) < 3)
+      onChange(near ? Math.min(frameCount, near.frame) : Math.round(t * frameCount))
     },
-    [frameCount, onChange],
+    [frameCount, onChange, markers],
   )
 
   useEffect(() => {
@@ -377,6 +386,16 @@ function TransportFrameSlider({
         )}
       >
         <div className="absolute left-0 right-0 top-1/2 h-0.5 -translate-y-1/2 rounded-[1px] bg-border" />
+        {!disabled &&
+          markers.map((m) =>
+            m.frame <= frameCount ? (
+              <div
+                key={m.frame}
+                className="pointer-events-none absolute top-1/2 h-2.5 w-0.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-marker"
+                style={{ left: `${(m.frame / frameCount) * 100}%` }}
+              />
+            ) : null,
+          )}
         <div
           ref={thumbRef}
           className="pointer-events-none absolute top-1/2 size-[9px] -translate-x-1/2 -translate-y-1/2 rounded-full border-[1.5px] border-muted-foreground bg-secondary box-border"
@@ -639,6 +658,11 @@ interface TimelineCanvasProps {
    *  via `ref.current(frame)`, bypassing React reconciliation for 60Hz playhead
    *  updates. Populated by TimelineCanvas on mount. */
   playheadDrawRef?: RefObject<((frame: number) => void) | null>
+  /** The arrangement's markers, sorted by frame. */
+  markers: readonly Marker[]
+  /** A press on a marker's flag or its name: the playhead goes there and its
+   *  editor opens. */
+  onPickMarker: (frame: number) => void
 }
 
 function TimelineCanvas({
@@ -676,8 +700,12 @@ function TimelineCanvas({
   onPasteAtPlayhead,
   playheadDrawRef,
   dragRedrawRef,
+  markers,
+  onPickMarker,
 }: TimelineCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null)
+  /** Where each named marker's tag was last drawn, so a press on it picks it. */
+  const markerTagsRef = useRef<Array<{ frame: number; x0: number; x1: number; y0: number; y1: number }>>([])
   const stickyBoxRef = useRef<StickyBox | null>(null)
   // Any OTHER way the selection changes invalidates the box — a single click,
   // a shift-click add, deselecting. Only a marquee finishing sets a new one.
@@ -1485,6 +1513,48 @@ function TimelineCanvas({
         }
       }
 
+      // ── Markers: a flag on the ruler, a line down every row ──
+      ctx.fillStyle = MARKER_COLOR
+      ctx.strokeStyle = MARKER_COLOR
+      ctx.lineWidth = 1
+      markerTagsRef.current = []
+      for (const { frame: mf, name } of markers) {
+        const mx = Math.round(toAxisX(mf)) + 0.5
+        if (mx < LABEL_W - 4 || mx > w + 4) continue
+        ctx.globalAlpha = 0.85
+        ctx.beginPath()
+        ctx.moveTo(mx, RULER_H)
+        ctx.lineTo(mx, h)
+        ctx.stroke()
+        ctx.globalAlpha = 1
+        ctx.beginPath()
+        ctx.moveTo(mx - 3.5, RULER_H - 9)
+        ctx.lineTo(mx + 3.5, RULER_H - 9)
+        ctx.lineTo(mx + 3.5, RULER_H - 3)
+        ctx.lineTo(mx, RULER_H)
+        ctx.lineTo(mx - 3.5, RULER_H - 3)
+        ctx.closePath()
+        ctx.fill()
+        // Its name on a tag flown from the line, just under the ruler.
+        if (name) {
+          ctx.save()
+          ctx.font = `500 10px ${FONT()}`
+          ctx.textAlign = "left"
+          ctx.textBaseline = "middle"
+          const tw = Math.ceil(ctx.measureText(name).width)
+          const tagX = mx - 0.5
+          const tagY = RULER_H + 1
+          const tagH = 14
+          ctx.beginPath()
+          ctx.roundRect(tagX, tagY, tw + 10, tagH, [0, 3, 3, 0])
+          ctx.fill()
+          ctx.fillStyle = MARKER_TEXT
+          ctx.fillText(name, tagX + 5, tagY + tagH / 2 + 0.5)
+          markerTagsRef.current.push({ frame: mf, x0: tagX, x1: tagX + tw + 10, y0: tagY, y1: tagY + tagH })
+          ctx.restore()
+        }
+      }
+
       // ── Playhead ──
       const px = toAxisX(frame)
       if (px >= LABEL_W && px <= w) {
@@ -1521,7 +1591,7 @@ function TimelineCanvas({
         }
       }
     }
-  }, [labels, offset, clip, pxPerFrame, yZoom, scrollX, selectedBone, selectedMorph, cameraTrack, frameCount, audioPeaks, audioDuration, visibleBones, selectedKeyframes, tab, getDopeFrames])
+  }, [labels, offset, clip, pxPerFrame, yZoom, scrollX, selectedBone, selectedMorph, cameraTrack, frameCount, audioPeaks, audioDuration, visibleBones, selectedKeyframes, tab, getDopeFrames, markers])
   drawRef2.current = draw
 
   // Layout-phase paint: `useEffect`+nested rAF ran after browser paint → playhead lagged 1–2 frames behind transport.
@@ -2332,6 +2402,77 @@ function TimelineCanvas({
     return () => window.removeEventListener("keydown", onGlobalKey)
   }, [getDopeFrames, onSetCurrentFrame, frameCount])
 
+  // Cmd/Ctrl+A: every key on the shown track, boxed, so the whole curve can be
+  // dragged up, down or along in one go. With no track picked it takes every
+  // column of the keys row. A window listener for the reason the arrows are.
+  useEffect(() => {
+    const onSelectAll = (e: KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey || e.code !== "KeyA") return
+      const target = e.target as HTMLElement | null
+      if (target && (["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName) || target.isContentEditable)) return
+      e.preventDefault()
+      const entries: SelectedKeyframe[] = []
+      const values: number[] = []
+      if (isCameraTab(tab)) {
+        for (const ch of cameraChannelsForTab(tab)) {
+          for (const kf of cameraTrack) {
+            entries.push({ frame: kf.frame, channel: ch.key, camera: true, type: "curve" })
+            values.push(ch.get(kf))
+          }
+        }
+      } else if (tab === "morph" && selectedMorph) {
+        for (const kf of clip.morphTracks.get(selectedMorph) ?? []) {
+          entries.push({ morph: selectedMorph, frame: kf.frame, type: "curve" })
+          values.push(kf.weight)
+        }
+      } else if (selectedBone) {
+        const track = clip.boneTracks.get(selectedBone) ?? []
+        for (const ch of getChannelsForTab(tab)) {
+          for (const kf of track) {
+            entries.push({ bone: selectedBone, frame: kf.frame, channel: ch.key, type: "curve" })
+            values.push(ch.get(kf))
+          }
+        }
+      } else {
+        const frames = [...getDopeFrames().keys()]
+        if (frames.length === 0) return
+        stickyBoxRef.current = { kind: "dope", minF: Math.min(...frames), maxF: Math.max(...frames) }
+        onMarqueeSelect(frames, false)
+        return
+      }
+      if (entries.length === 0) return
+      const frames = entries.map((k) => k.frame)
+      const lo = Math.min(...values)
+      const hi = Math.max(...values)
+      const ax = getAxisConfig(tab)
+      const pad = ((ax.max - ax.min) / Math.max(0.0001, yZoom)) * 0.03
+      stickyBoxRef.current = {
+        kind: "curve",
+        minF: Math.min(...frames) - 0.5,
+        maxF: Math.max(...frames) + 0.5,
+        minV: lo - pad,
+        maxV: hi + pad,
+      }
+      onMarqueeSelectCurve(entries, false)
+    }
+    window.addEventListener("keydown", onSelectAll)
+    return () => window.removeEventListener("keydown", onSelectAll)
+  }, [tab, clip, cameraTrack, selectedBone, selectedMorph, yZoom, getDopeFrames, onMarqueeSelect, onMarqueeSelectCurve])
+
+  /** The marker whose flag (on the ruler) or name tag is under the pointer. */
+  const markerAtPoint = (e: React.MouseEvent): number | null => {
+    const el = canvasRef.current
+    if (!el || markers.length === 0) return null
+    const rect = el.getBoundingClientRect()
+    const x = e.clientX - rect.left
+    const y = e.clientY - rect.top
+    const tag = markerTagsRef.current.find((g) => x >= g.x0 && x <= g.x1 && y >= g.y0 && y <= g.y1)
+    if (tag) return tag.frame
+    if (y >= RULER_H || x < LABEL_W) return null
+    const flag = markers.find((m) => Math.abs(LABEL_W - scrollX + m.frame * pxPerFrame - x) <= 5)
+    return flag ? flag.frame : null
+  }
+
   return (
     <canvas
       ref={canvasRef}
@@ -2342,6 +2483,13 @@ function TimelineCanvas({
       style={{ width: "100%", height: "100%", display: "block", outline: "none" }}
       onMouseDown={(e) => {
         e.currentTarget.focus()
+        // A marker's flag or its name: pick it instead of scrubbing or boxing.
+        const picked = e.button === 0 ? markerAtPoint(e) : null
+        if (picked != null) {
+          e.preventDefault()
+          onPickMarker(picked)
+          return
+        }
         onMouseDown(e)
       }}
       onMouseMove={onMouseMove}
@@ -2349,6 +2497,54 @@ function TimelineCanvas({
       onMouseLeave={endDrag}
       onKeyDown={onKeyDown}
     />
+  )
+}
+
+/** A marker's name, and the way to remove it. Opens under its flag. */
+function MarkerEditor({
+  marker,
+  labels,
+  onName,
+  onDelete,
+  onDone,
+}: {
+  marker: Marker
+  labels: Dictionary["timeline"]
+  onName: (name: string) => void
+  onDelete: () => void
+  onDone: () => void
+}) {
+  const [name, setName] = useState(marker.name ?? "")
+  return (
+    <>
+      <span className="pl-1 font-mono text-[11px] tabular-nums text-muted-foreground">{padFrame4(marker.frame)}</span>
+      <Input
+        autoFocus
+        value={name}
+        placeholder={labels.markerName}
+        aria-label={labels.markerName}
+        onChange={(e) => {
+          setName(e.target.value)
+          onName(e.target.value)
+        }}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" || e.key === "Escape") {
+            e.preventDefault()
+            onDone()
+          }
+        }}
+        className="h-6 w-36 rounded-chip px-1.5 text-xs md:text-xs"
+      />
+      <Button
+        type="button"
+        variant="ghost"
+        size="sm"
+        onClick={onDelete}
+        className="h-6 shrink-0 rounded-chip px-1.5 text-xs text-muted-foreground hover:text-red-400"
+      >
+        {labels.markerDelete}
+      </Button>
+    </>
   )
 }
 
@@ -2406,7 +2602,8 @@ export function Timeline({
   const selectedKeyframes = useStudioSelector((s) => s.selectedKeyframes)
   const cameraTrack = useStudioSelector((s) => s.cameraTrack)
   const cameraSelected = useStudioSelector((s) => s.cameraSelected)
-  const { commit, commitCamera, setSelectedKeyframes, setActivePlacement } = useStudioActions()
+  const markers = useStudioSelector((s) => s.markers)
+  const { commit, commitCamera, setSelectedKeyframes, setActivePlacement, setMarkers } = useStudioActions()
   const t = useT()
   const arrangementEnd = useArrangementEnd()
   const activeOffset = useActiveOffset()
@@ -2717,6 +2914,46 @@ export function Timeline({
   //     store for downstream subscribers (inspector, etc.).
   const dragRedrawRef = useRef<(() => void) | null>(null)
   const dragTouchedRef = useRef(false)
+
+  // ── Markers ──
+  // M marks the frame under the playhead, or unmarks it, in either view; the
+  // flag in the toolbar does the same. Shift+M and Alt+M step to the next and
+  // the previous one.
+  const liveFrameRef = usePlaybackFrameRef()
+  const markerAt = Math.round(currentFrame)
+  const onMarker = markers.some((m) => m.frame === markerAt)
+  const [editingMarker, setEditingMarker] = useState<number | null>(null)
+  const editing = editingMarker === null ? null : (markers.find((m) => m.frame === editingMarker) ?? null)
+  const markersRef = useRef(markers)
+  markersRef.current = markers
+  const pickMarker = useCallback(
+    (frame: number) => {
+      setPlaying(false)
+      setCurrentFrame(frame)
+      setEditingMarker(frame)
+    },
+    [setPlaying, setCurrentFrame],
+  )
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.repeat) return
+      if (e.code !== "KeyM") return
+      const target = e.target as HTMLElement | null
+      if (target && (["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName) || target.isContentEditable)) return
+      e.preventDefault()
+      const at = Math.round(liveFrameRef.current)
+      if (e.shiftKey || e.altKey) {
+        const to = neighbourMarker(markersRef.current, at, e.altKey ? -1 : 1)
+        if (!to) return
+        setPlaying(false)
+        setCurrentFrame(to.frame)
+        return
+      }
+      setMarkers((list) => toggleMarker(list, at))
+    }
+    window.addEventListener("keydown", onKey)
+    return () => window.removeEventListener("keydown", onKey)
+  }, [liveFrameRef, setMarkers, setPlaying, setCurrentFrame])
 
   const onMoveDopeKeyframe = useCallback(
     (
@@ -3044,6 +3281,7 @@ export function Timeline({
           value={currentFrame}
           thumbRef={thumbElRef}
           label={t.timeline.scrub}
+          markers={markers}
           onChange={(f) => {
             setPlaying(false)
             setCurrentFrame(f)
@@ -3103,6 +3341,18 @@ export function Timeline({
             )}
           />
         </div>
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          aria-label={t.timeline.marker}
+          title={t.timeline.marker}
+          aria-pressed={onMarker}
+          onClick={() => setMarkers((list) => toggleMarker(list, markerAt))}
+          className="flex size-5 shrink-0 items-center justify-center p-0 text-muted-foreground hover:bg-transparent hover:text-foreground focus-visible:ring-0 dark:hover:bg-transparent"
+        >
+          <Flag className={cn("size-3", onMarker && "fill-marker text-marker")} strokeWidth={1.75} />
+        </Button>
         <div className="mx-0.5 h-3.5 w-px shrink-0 bg-line" />
         {arranging ? (
           <>
@@ -3207,13 +3457,44 @@ export function Timeline({
         ) : null}
       </div>
       {/* Canvas */}
-      <div ref={timelineAreaRef} style={{ flex: 1, minHeight: 0 }}>
+      <div ref={timelineAreaRef} className="relative" style={{ flex: 1, minHeight: 0 }}>
+        {editing && (
+          <Popover open onOpenChange={(o) => !o && setEditingMarker(null)}>
+            <PopoverAnchor asChild>
+              <div
+                aria-hidden
+                className="pointer-events-none absolute size-0"
+                style={{
+                  left: (arranging ? ARRANGE_LABEL_W : LABEL_W) - scrollX + editing.frame * pxPerFrame,
+                  top: RULER_H,
+                }}
+              />
+            </PopoverAnchor>
+            <PopoverContent side="bottom" align="start" className="flex items-center gap-1.5 p-1.5">
+              <MarkerEditor
+                key={editing.frame}
+                marker={editing}
+                labels={t.timeline}
+                onName={(name) =>
+                  setMarkers((list) => list.map((m) => (m.frame === editing.frame ? { frame: m.frame, name } : m)))
+                }
+                onDelete={() => {
+                  setMarkers((list) => list.filter((m) => m.frame !== editing.frame))
+                  setEditingMarker(null)
+                }}
+                onDone={() => setEditingMarker(null)}
+              />
+            </PopoverContent>
+          </Popover>
+        )}
         {arranging ? (
           <ArrangeView
             pxPerFrame={pxPerFrame}
             scrollX={scrollX}
             labelWidth={ARRANGE_LABEL_W}
             frameCount={fc}
+            markers={markers}
+            onPickMarker={pickMarker}
             playheadRef={arrangePlayheadRef}
             onEditPlacement={(id) => {
               setActivePlacement(id)
@@ -3259,6 +3540,8 @@ export function Timeline({
             onPasteAtPlayhead={onPasteAtPlayhead}
             playheadDrawRef={innerDrawRef}
             dragRedrawRef={dragRedrawRef}
+            markers={markers}
+            onPickMarker={pickMarker}
           />
         ) : (
           <div

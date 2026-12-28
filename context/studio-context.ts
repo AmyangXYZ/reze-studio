@@ -16,6 +16,7 @@ import {
 } from "react"
 import type { AnimationClip, CameraKeyframe } from "reze-engine"
 import { clipAfterKeyframeEdit, cloneAnimationClip } from "@/lib/utils"
+import { markersFrom, type Marker } from "@/lib/markers"
 import {
   emptyTrack,
   findPlacement,
@@ -72,6 +73,10 @@ export type StudioState = {
   activePlacementId: PlacementId | null
   /** Arrange-view selection. Not in history — picking a block is not an edit. */
   selectedPlacementIds: PlacementId[]
+  /** Frames picked out on the arrangement's axis (lib/markers.ts). View
+   *  furniture that travels with the draft: marking a frame is not an edit to
+   *  the motion, so it stays out of undo. */
+  markers: Marker[]
   clip: AnimationClip | null
   clipDisplayName: string
   selectedBone: string | null
@@ -162,6 +167,7 @@ export type StudioActions = {
   /** Edit the clip this placement plays, in arrangement time. */
   setActivePlacement: (id: PlacementId | null) => void
   setSelectedPlacements: Dispatch<SetStateAction<PlacementId[]>>
+  setMarkers: Dispatch<SetStateAction<Marker[]>>
   removeLibraryClip: (id: ClipId) => void
   renameLibraryClip: (id: ClipId, name: string) => void
   /** Load a clip without recording history — for VMD imports, PMX swaps,
@@ -190,6 +196,7 @@ const INITIAL_STATE: StudioState = {
   activeClipId: null,
   activePlacementId: null,
   selectedPlacementIds: [],
+  markers: [],
   clip: null,
   clipDisplayName: "clip",
   selectedBone: null,
@@ -391,6 +398,7 @@ function createStudioStore(): StudioStore {
         activePlacementId: placement.id,
         activeClipId: entry.id,
         selectedPlacementIds: [],
+        markers: [],
         clip: finalNext,
         clipDisplayName: name,
         clipSnapshot: cloneAnimationClip(finalNext),
@@ -441,6 +449,7 @@ function createStudioStore(): StudioStore {
     },
 
     setSelectedPlacements: (payload) => update("selectedPlacementIds", payload),
+    setMarkers: (payload) => update("markers", markersFrom(resolve(payload, state.markers))),
 
     restoreLibrary: (library, tracks, activeClipId) => {
       const active = library.find((c) => c.id === activeClipId) ?? library[0] ?? null

@@ -3,6 +3,7 @@ import { Instrument_Sans, JetBrains_Mono } from "next/font/google"
 import "./globals.css"
 import { Analytics } from "@vercel/analytics/next"
 import { SiteNotice } from "@/components/site-notice"
+import { I18nProvider } from "@/lib/i18n"
 import { CrashLogCapture } from "@/components/crash-log-capture"
 import { NoStickyFocus } from "@/components/no-sticky-focus"
 import { NoNativeContextMenu } from "@/components/no-native-context-menu"
@@ -45,8 +46,10 @@ export default function RootLayout({
         <CrashLogCapture />
         <NoStickyFocus />
         <NoNativeContextMenu />
-        {children}
-        <SiteNotice />
+        <I18nProvider>
+          {children}
+          <SiteNotice />
+        </I18nProvider>
         <Analytics />
       </body>
     </html>

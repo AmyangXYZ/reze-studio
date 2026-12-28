@@ -52,6 +52,7 @@ import {
   useCutSelectedPlacements,
   usePastePlacements,
   useRemoveSelectedPlacements,
+  useArrangeKeys,
 } from "@/components/arrange-view"
 import { useEngineClip } from "@/lib/engine-sync"
 import { MaterialList } from "@/components/material-list"
@@ -838,6 +839,7 @@ export function StudioPage() {
   const toEngineClip = useEngineClip()
   const activeOffset = useActiveOffset()
   const removeSelectedPlacements = useRemoveSelectedPlacements()
+  const arrangeKey = useArrangeKeys()
   const copySelectedPlacements = useCopySelectedPlacements()
   const cutSelectedPlacements = useCutSelectedPlacements()
   const pastePlacements = usePastePlacements()
@@ -860,6 +862,7 @@ export function StudioPage() {
   const ikEnabled = useStudioSelector((s) => s.ikEnabled)
   const cameraTrack = useStudioSelector((s) => s.cameraTrack)
   const cameraSelected = useStudioSelector((s) => s.cameraSelected)
+  const markers = useStudioSelector((s) => s.markers)
   const cameraVmdEnabled = useStudioSelector((s) => s.cameraVmdEnabled)
   const {
     commit,
@@ -938,6 +941,10 @@ export function StudioPage() {
   useEffect(() => {
     cameraSelectedRef.current = cameraSelected
   }, [cameraSelected])
+  const markersRef = useRef(markers)
+  useEffect(() => {
+    markersRef.current = markers
+  }, [markers])
   /** Latest timeline view reported by <Timeline> — read fresh at save time,
    *  same reasoning as the camera below (no owning state here, just a mirror). */
   const timelineViewRef = useRef<StoredTimelineView | undefined>(undefined)
@@ -1170,6 +1177,7 @@ export function StudioPage() {
       ikEnabled: ikEnabledRef.current,
       cameraTrack: cameraTrackRef.current,
       cameraSelected: cameraSelectedRef.current,
+      markers: markersRef.current,
       camera: engine
         ? { alpha: engine.getCameraAlpha(), beta: engine.getCameraBeta(), distance: engine.getCameraDistance() }
         : undefined,
@@ -1198,6 +1206,7 @@ export function StudioPage() {
     ikEnabled,
     cameraTrack,
     cameraSelected,
+    markers,
     buildDraftExtras,
   ])
 
@@ -1253,6 +1262,8 @@ export function StudioPage() {
         } else if (mod && e.key.toLowerCase() === "v") {
           e.preventDefault()
           pastePlacements()
+        } else if (t?.getAttribute("role") !== "slider" && arrangeKey(e)) {
+          e.preventDefault()
         }
       }
       if (e.code === "Home") setCurrentFrame(0)
@@ -1282,6 +1293,7 @@ export function StudioPage() {
     undo,
     redo,
     timelineMode,
+    arrangeKey,
     removeSelectedPlacements,
     copySelectedPlacements,
     cutSelectedPlacements,

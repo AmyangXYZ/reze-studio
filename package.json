@@ -1,6 +1,6 @@
 {
   "name": "reze-studio",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
   "scripts": {
     "dev": "next dev --port 4000",
@@ -19,7 +19,7 @@
     "react": "19.2.3",
     "react-dom": "19.2.3",
     "react-resizable-panels": "^4.12.3",
-    "reze-engine": "^0.67.0",
+    "reze-engine": "^0.90.1",
     "tailwind-merge": "^3.4.0"
   },
   "devDependencies": {

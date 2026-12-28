@@ -503,3 +503,43 @@ export function retainForModel(
     library: project.library.map((c) => ({ ...c, clip: clipRetainedForModel(c.clip, boneNames, morphNames) })),
   }
 }
+
+/**
+ * Move several placements at once, or lay down copies of them.
+ *
+ * Each `laneIndex` is a position in the lane list, and one past the end makes
+ * a lane. The moved blocks leave their lanes first, so they can trade places
+ * with each other; each then lands through `fitStart`, beside whatever it ran
+ * into. Returns the input project untouched when any of them has nowhere to
+ * go, so a group never arrives with a member missing.
+ */
+export function movePlacements(
+  project: Project,
+  moves: readonly { id: PlacementId; start: number; laneIndex: number }[],
+  copy = false,
+): { project: Project; ids: PlacementId[] } {
+  const sources = moves
+    .map((m) => ({ move: m, found: findPlacement(project, m.id) }))
+    .filter((x): x is { move: (typeof moves)[number]; found: NonNullable<ReturnType<typeof findPlacement>> } => x.found != null)
+    .sort((a, b) => a.move.start - b.move.start)
+  if (sources.length === 0) return { project, ids: [] }
+
+  const moving = new Set(sources.map((s) => s.move.id))
+  let tracks = project.tracks.map((t) =>
+    copy ? t : { ...t, placements: t.placements.filter((p) => !moving.has(p.id)) },
+  )
+  const lastLane = Math.max(...sources.map((s) => s.move.laneIndex))
+  while (tracks.length <= lastLane) tracks = [...tracks, emptyTrack(`Track ${tracks.length + 1}`)]
+
+  const ids: PlacementId[] = []
+  for (const { move, found } of sources) {
+    const lane = tracks[Math.max(0, move.laneIndex)]
+    const length = placementLength(found.placement, found.libraryClip.clip)
+    const at = fitStart({ ...project, tracks }, lane, move.start, length)
+    if (at == null) return { project, ids: [] }
+    const landed: Placement = { ...found.placement, id: copy ? newId() : found.placement.id, start: at }
+    ids.push(landed.id)
+    tracks = tracks.map((t) => (t.id === lane.id ? { ...t, placements: sortedPlacements([...t.placements, landed]) } : t))
+  }
+  return { project: withTracks(project, tracks), ids }
+}

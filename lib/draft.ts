@@ -27,6 +27,7 @@ import type {
 } from "reze-engine"
 import { Quat, Vec3 } from "reze-engine"
 import type { SelectedKeyframe } from "@/context/studio-context"
+import type { Marker } from "@/lib/markers"
 
 const DB_NAME = "reze-studio-draft"
 const DB_VERSION = 1
@@ -85,6 +86,8 @@ export type DraftExtras = {
   ikEnabled?: boolean
   camera?: StoredCamera
   timelineView?: StoredTimelineView
+  /** The arrangement's markers (lib/markers.ts). */
+  markers?: Marker[]
 }
 
 /** One library entry on disk. The clip needs the same hand-rolled encoding the
